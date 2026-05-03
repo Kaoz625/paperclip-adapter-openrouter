@@ -117,4 +117,6 @@ export interface OpenRouterConfig {
    * prepended to the system prompt. Takes precedence over systemPrompt
    * if both are set. */
   instructionsFilePath?: string;
+  /** Override base URL for OpenAI-compatible endpoints (e.g. Modal direct: https://api.us-west-2.modal.direct/v1) */
+  baseUrl?: string;
 }

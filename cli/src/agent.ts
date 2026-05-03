@@ -8,6 +8,7 @@ export interface AgentOptions {
   model: string;
   maxTokens: number;
   apiKey: string;
+  baseUrl?: string;
   outputFormat: 'stream-json' | 'text';
 }
 
@@ -33,7 +34,7 @@ export async function runAgent(options: AgentOptions) {
     let toolCalls: ToolCallPart[] = [];
 
     for await (const chunk of streamResponse(
-      { apiKey: options.apiKey, model: options.model, maxTokens: options.maxTokens },
+      { apiKey: options.apiKey, model: options.model, maxTokens: options.maxTokens, baseUrl: options.baseUrl },
       messages,
       toolDefinitions
     )) {

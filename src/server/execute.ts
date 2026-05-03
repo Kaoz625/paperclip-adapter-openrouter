@@ -1,12 +1,7 @@
 /**
- * OpenRouter adapter execute() — thin proxy to openrouter-cli.
+ * OpenRouter adapter execute() — spawns openrouter-cli subprocess.
  *
- * Responsibilities:
- *   - Build prompt from Paperclip wake context + skills
- *   - Spawn openrouter-cli with the prompt
- *   - Map CLI's stream-json events to Paperclip TranscriptEntry
- *   - Manage issue state (in_progress at start, done/blocked at end)
- *   - Post the final assistant output as an issue comment
+ * Fixed for @paperclipai/adapter-utils 2026.403.0 API.
  */
 
 import type {
@@ -14,19 +9,15 @@ import type {
   AdapterExecutionResult,
   UsageSummary,
 } from "@paperclipai/adapter-utils";
+import { asString, asNumber } from "@paperclipai/adapter-utils/server-utils";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import fs from "node:fs/promises";
-import {
-  renderPaperclipWakePrompt,
-} from "@paperclipai/adapter-utils/server-utils";
 
 import {
   OPENROUTER_GENERATION_ENDPOINT,
   type OpenRouterConfig,
 } from "../index.js";
-import { PaperclipApi, PaperclipApiError } from "./paperclip-api.js";
 import { loadSkills, renderSkillsForPrompt } from "./skills.js";
 import {
   emitInit,
@@ -36,87 +27,77 @@ import {
   emitResult,
   emitSystem,
   writeRawStderr,
-  type OnLog,
 } from "./transcript.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.resolve(__dirname, "../../cli/dist/index.js");
 
 export async function execute(
-  ctx: AdapterExecutionContext<OpenRouterConfig>
+  ctx: AdapterExecutionContext
 ): Promise<AdapterExecutionResult> {
-  const { wake, issueId, config, onLog, authToken } = ctx;
+  const { runId, agent, runtime, config: rawConfig, context, onLog, authToken } = ctx;
 
-  const api = new PaperclipApi(ctx);
+  const config = rawConfig as unknown as OpenRouterConfig;
 
-  // ----------------------------------------------------------------------
-  // 1. Set issue to in_progress
-  // ----------------------------------------------------------------------
+  // Resolve model
+  const model = asString(rawConfig.model, "openrouter/auto");
+
+  // Build prompt from context (Paperclip passes wake data here)
+  const wakeReason = asString(context.wakeReason, "");
+  const taskId = asString(context.taskId ?? context.issueId, "");
+  const prompt = config.instructionsFilePath
+    ? `Agent: ${agent.name}\nTask: ${taskId}\nWake: ${wakeReason}`
+    : buildPrompt(agent.name, taskId, wakeReason, context, config);
+
+  const sessionId = runtime.sessionDisplayId ?? runtime.sessionId ?? runId;
+
+  emitInit(onLog, { model, sessionId });
+
+  // Load and inject skills into prompt
+  let fullPrompt = prompt;
   try {
-    await api.updateIssueState(issueId, "in_progress");
-  } catch (err) {
-    emitSystem(onLog, `Failed to set issue to in_progress: ${err}`);
-    // Continue anyway
-  }
-
-  // ----------------------------------------------------------------------
-  // 2. Build the prompt
-  // ----------------------------------------------------------------------
-  let prompt = "";
-  try {
-    const skills = await loadSkills(config);
+    const skills = await loadSkills({ agentConfig: rawConfig, onLog });
     const renderedSkills = renderSkillsForPrompt(skills);
-    const paperclipWake = renderPaperclipWakePrompt(wake, {
-      skillsPrompt: renderedSkills,
-      supportsImages: false,
-    });
-    prompt = paperclipWake;
-  } catch (err) {
-    emitSystem(onLog, `Error building prompt: ${err}`);
-    await api.addComment(issueId, `Failed to build prompt: ${err}`);
-    await api.updateIssueState(issueId, "blocked");
-    return { status: "error" };
+    if (renderedSkills) {
+      fullPrompt = `${renderedSkills}\n\n${prompt}`;
+    }
+  } catch {
+    // Skills are optional — proceed without them
   }
 
-  emitInit(onLog, { model: config.model || "anthropic/claude-3.5-sonnet" });
-
-  // ----------------------------------------------------------------------
-  // 3. Spawn openrouter-cli
-  // ----------------------------------------------------------------------
+  // Spawn openrouter-cli
   const cliArgs = [
     CLI_PATH,
     "--print",
     "--output-format", "stream-json",
-    "--model", config.model || "anthropic/claude-3.5-sonnet",
-    "--max-tokens", String(config.maxTokens || 4096),
+    "--model", model,
+    "--max-tokens", String(asNumber(rawConfig.maxTokens, 4096)),
+    ...(config.baseUrl ? ["--base-url", config.baseUrl] : []),
   ];
 
-  const env = {
-    ...process.env,
-    OPENROUTER_API_KEY: authToken,
+  const env: Record<string, string> = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([, v]) => v !== undefined) as [string, string][]
+    ),
+    // authToken is Paperclip's internal JWT — not the OpenRouter key. Use config.apiKey first.
+    OPENROUTER_API_KEY: config.apiKey ?? process.env.OPENROUTER_API_KEY ?? "",
   };
 
   const child = spawn("node", cliArgs, {
-    cwd: config.cwd || process.cwd(),
+    cwd: process.cwd(),
     env,
     stdio: ["pipe", "pipe", "pipe"],
   });
 
-  // Write prompt to stdin
-  child.stdin.write(prompt);
+  child.stdin.write(fullPrompt);
   child.stdin.end();
 
   let finalAssistantContent = "";
   const usage: UsageSummary = {
     inputTokens: 0,
     outputTokens: 0,
-    totalTokens: 0,
-    costUsd: 0,
   };
 
-  // ----------------------------------------------------------------------
-  // 4. Process stream-json events from CLI
-  // ----------------------------------------------------------------------
   const stdoutPromise = new Promise<void>((resolve, reject) => {
     let buffer = "";
     child.stdout.on("data", (chunk: Buffer) => {
@@ -135,36 +116,29 @@ export async function execute(
               break;
             case "tool_use":
               emitToolCall(onLog, {
-                id: event.id,
                 name: event.name,
-                arguments: JSON.stringify(event.input),
+                input: event.input,
+                toolUseId: event.id,
               });
               break;
             case "tool_result":
               emitToolResult(onLog, {
                 toolUseId: event.id,
                 content: event.content,
-                isError: event.is_error,
-                durationMs: event.duration_ms,
+                isError: event.is_error ?? false,
               });
               break;
             case "error":
               emitSystem(onLog, `CLI error: ${event.message}`);
               break;
-            case "done":
-              // All good
-              break;
             default:
-              // Unknown event, ignore
               break;
           }
         } catch {
-          // Not JSON, treat as raw stdout (shouldn't happen with stream-json)
           emitSystem(onLog, `CLI stdout: ${line}`);
         }
       }
     });
-
     child.stdout.on("end", resolve);
     child.stdout.on("error", reject);
   });
@@ -178,59 +152,66 @@ export async function execute(
   });
 
   const exitCode = await new Promise<number>((resolve) => {
-    child.on("close", resolve);
+    child.on("close", (code) => resolve(code ?? 0));
   });
 
   await Promise.all([stdoutPromise, stderrPromise]);
 
-  // ----------------------------------------------------------------------
-  // 5. Fetch usage from OpenRouter generation endpoint
-  // ----------------------------------------------------------------------
+  // Try to fetch usage from OpenRouter generation endpoint (best-effort)
   try {
-    // The CLI doesn't report usage, so we query the generation endpoint
-    // This is best-effort; if it fails we still have a successful run.
+    const apiKey = authToken ?? config.apiKey ?? process.env.OPENROUTER_API_KEY ?? "";
     const genRes = await fetch(OPENROUTER_GENERATION_ENDPOINT, {
-      headers: { Authorization: `Bearer ${authToken}` },
+      headers: { Authorization: `Bearer ${apiKey}` },
     });
     if (genRes.ok) {
-      const genData = await genRes.json() as any;
-      // Find the most recent generation for this model
+      const genData = await genRes.json() as { data?: Array<{ usage?: { prompt_tokens?: number; completion_tokens?: number } }> };
       const latest = genData.data?.[0];
-      if (latest) {
-        usage.inputTokens = latest.usage?.prompt_tokens || 0;
-        usage.outputTokens = latest.usage?.completion_tokens || 0;
-        usage.totalTokens = latest.usage?.total_tokens || 0;
-        usage.costUsd = latest.total_cost || 0;
+      if (latest?.usage) {
+        usage.inputTokens = latest.usage.prompt_tokens ?? 0;
+        usage.outputTokens = latest.usage.completion_tokens ?? 0;
       }
     }
   } catch {
     // Ignore usage fetch errors
   }
 
-  // ----------------------------------------------------------------------
-  // 6. Add final comment and update issue state
-  // ----------------------------------------------------------------------
-  if (finalAssistantContent) {
-    await api.addComment(issueId, finalAssistantContent);
-  } else {
-    await api.addComment(issueId, "_(No output from agent)_");
-  }
-
-  if (exitCode === 0) {
-    await api.updateIssueState(issueId, "done");
-  } else {
-    await api.updateIssueState(issueId, "blocked");
-    await api.addComment(issueId, `CLI exited with code ${exitCode}`);
-  }
-
   emitResult(onLog, {
-    exitCode,
-    finalAnswer: finalAssistantContent.slice(0, 500),
-    usage,
+    text: finalAssistantContent.slice(0, 500),
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    isError: exitCode !== 0,
   });
 
   return {
-    status: exitCode === 0 ? "success" : "error",
+    exitCode,
+    signal: null,
+    timedOut: false,
     usage,
+    model,
+    summary: finalAssistantContent.slice(0, 200) || undefined,
   };
+}
+
+function buildPrompt(
+  agentName: string,
+  taskId: string,
+  wakeReason: string,
+  context: Record<string, unknown>,
+  config: OpenRouterConfig,
+): string {
+  const parts: string[] = [];
+
+  if (config.systemPrompt) {
+    parts.push(config.systemPrompt);
+  } else {
+    parts.push(`You are ${agentName}, an AI agent running inside Paperclip.`);
+  }
+
+  if (taskId) parts.push(`Task ID: ${taskId}`);
+  if (wakeReason) parts.push(`Wake reason: ${wakeReason}`);
+
+  const extraContext = typeof context.prompt === "string" ? context.prompt.trim() : "";
+  if (extraContext) parts.push(extraContext);
+
+  return parts.join("\n\n");
 }

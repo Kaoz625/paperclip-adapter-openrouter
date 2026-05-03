@@ -1,4 +1,5 @@
 import { createOpenRouter } from '@openrouter/ai-sdk-provider';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { streamText, type CoreMessage } from 'ai';
 import type { Tool } from './tools/index.js';
 
@@ -6,6 +7,8 @@ export interface OpenRouterConfig {
   apiKey: string;
   model: string;
   maxTokens?: number;
+  /** Override base URL for OpenAI-compatible endpoints (e.g. Modal direct) */
+  baseUrl?: string;
 }
 
 export async function* streamResponse(
@@ -13,10 +16,24 @@ export async function* streamResponse(
   messages: CoreMessage[],
   tools: Record<string, any>
 ) {
-  const openrouter = createOpenRouter({ apiKey: config.apiKey });
+  const baseUrl = config.baseUrl || process.env.OPENROUTER_BASE_URL;
+
+  let modelProvider: any;
+  if (baseUrl) {
+    // Use generic OpenAI-compatible provider for custom endpoints (e.g. Modal)
+    const provider = createOpenAICompatible({
+      name: 'custom',
+      baseURL: baseUrl,
+      apiKey: config.apiKey,
+    });
+    modelProvider = provider(config.model);
+  } else {
+    const openrouter = createOpenRouter({ apiKey: config.apiKey });
+    modelProvider = openrouter(config.model);
+  }
 
   const result = await streamText({
-    model: openrouter(config.model),
+    model: modelProvider,
     messages,
     maxTokens: config.maxTokens || 4096,
     tools,
